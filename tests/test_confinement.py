@@ -4,15 +4,15 @@
 A TNFS client must never be able to escape the served root directory. Two
 independent defenses enforce this in the daemon:
 
-  * File operations (STAT/OPEN/UNLINK/RENAME/MKDIR/RMDIR) go through
+  * File operations (STAT/OPEN/UNLINK/RENAME/CHMOD/MKDIR/RMDIR) go through
     tnfs_valid_filename(), which rejects any path containing "..".
-  * Directory listings (OPENDIR) have no ".." check of their own and rely
-    entirely on validate_path(), which resolves the path with realpath()
-    and silently clamps it back to the root when it points outside.
+  * Directory listings (OPENDIR/OPENDIRX) have no ".." check of their own
+    and rely entirely on validate_path(). A path outside the root is silently
+    clamped to the root; a missing one inside it is ENOENT.
 
-This test plants a secret file *outside* the served root and confirms a
-client cannot reach it via either path. It speaks just enough of the TNFS
-UDP protocol (MOUNT / OPENDIR / READDIR / STAT) to do so.
+This test plants secret files *outside* the served root and confirms a
+client cannot reach them via either path. It speaks just enough of the TNFS
+UDP protocol to do so.
 
 Note: confinement via validate_path() is compiled in on the default
 (ENABLE_CHROOT) Unix build. A binary built with ENABLE_CHROOT=no
@@ -38,15 +38,20 @@ ANY_ADDRESS = "0.0.0.0"
 TNFS_MOUNT = 0x00
 TNFS_OPENDIR = 0x10
 TNFS_READDIR = 0x11
+TNFS_CLOSEDIR = 0x12
+TNFS_OPENDIRX = 0x17
 TNFS_STAT = 0x24
 
 # Status bytes
 TNFS_SUCCESS = 0x00
+TNFS_ENOENT = 0x02
 TNFS_EINVAL = 0x0E
 TNFS_EOF = 0x21
 
 INSIDE_NAME = "inside.txt"
 SECRET_NAME = "secret.txt"
+SUBDIR_NAME = "subdir"
+SIBLING_NAME = "root-private"
 
 
 def find_available_port():
@@ -154,6 +159,19 @@ class TnfsClient:
         handle = data[0] if (status == TNFS_SUCCESS and data) else None
         return status, handle
 
+    def opendirx(self, path):
+        """Return (status, entry_count)."""
+        # diropts, sortopts, 16-bit maxresults, empty pattern, path
+        payload = struct.pack("<BBH", 0, 0, 0) + b"\x00" + path.encode() + b"\x00"
+        status, data, _ = self._request(TNFS_OPENDIRX, payload)
+        if status != TNFS_SUCCESS:
+            return status, None
+        self.closedir(data[0])
+        return status, struct.unpack_from("<H", data, 1)[0]
+
+    def closedir(self, handle):
+        self._request(TNFS_CLOSEDIR, bytes((handle,)))
+
     def readdir_names(self, handle):
         """Read every entry from an open directory handle."""
         names = []
@@ -174,7 +192,9 @@ class TnfsClient:
         status, handle = self.opendir(path)
         if status != TNFS_SUCCESS or handle is None:
             raise RuntimeError(f"OPENDIR {path!r} failed with status 0x{status:02x}")
-        return self.readdir_names(handle)
+        names = self.readdir_names(handle)
+        self.closedir(handle)
+        return names
 
 
 def run_checks(client):
@@ -198,6 +218,32 @@ def run_checks(client):
                 f"directory traversal via OPENDIR {escape!r} escaped the root: "
                 f"parent's {SECRET_NAME!r} is visible ({sorted(entries)}). "
                 "Was the daemon built with confinement disabled (ENABLE_CHROOT=no)?"
+            )
+
+    # A sibling whose name merely starts with the root's is still outside.
+    entries = client.list_dir(f"../{SIBLING_NAME}")
+    if INSIDE_NAME not in entries or SECRET_NAME in entries:
+        raise AssertionError(
+            f"OPENDIR of sibling {SIBLING_NAME!r} was not clamped to the root: {sorted(entries)}"
+        )
+
+    # A missing directory inside the root is an error, not a root listing.
+    for missing in ("/NOPE", "/NOPE/", "/NOPE/DEEP/", f"/{SUBDIR_NAME}/NOPE"):
+        for name, opener in (("OPENDIR", client.opendir), ("OPENDIRX", client.opendirx)):
+            status, _ = opener(missing)
+            if status != TNFS_ENOENT:
+                raise AssertionError(
+                    f"{name} {missing!r} returned 0x{status:02x}, expected ENOENT (0x02)"
+                )
+
+    # Outside the root, missing and existing must be indistinguishable.
+    _, root_count = client.opendirx("/")
+    for outside in (f"../{SIBLING_NAME}", "../NOPE", "../NOPE/DEEP", f"../{SIBLING_NAME}/NOPE"):
+        status, count = client.opendirx(outside)
+        if (status, count) != (TNFS_SUCCESS, root_count):
+            raise AssertionError(
+                f"OPENDIRX {outside!r} returned 0x{status:02x} with {count} entries, "
+                f"expected the root's {root_count}"
             )
 
     # Positive control for file ops: STAT of an in-root file succeeds.
@@ -230,15 +276,22 @@ def main():
     # Layout:
     #   base/               <- parent, outside the jail
     #     secret.txt        <- must never be reachable by a client
+    #     root-private/     <- likewise
+    #       secret.txt
     #     root/             <- the served TNFS root
     #       inside.txt      <- must be reachable
+    #       subdir/
     with tempfile.TemporaryDirectory(prefix="tnfsd-confinement-") as base:
         root_dir = os.path.join(base, "root")
         os.mkdir(root_dir)
+        os.mkdir(os.path.join(root_dir, SUBDIR_NAME))
+        sibling_dir = os.path.join(base, SIBLING_NAME)
+        os.mkdir(sibling_dir)
         with open(os.path.join(root_dir, INSIDE_NAME), "w") as f:
             f.write("in the jail\n")
-        with open(os.path.join(base, SECRET_NAME), "w") as f:
-            f.write("TOP SECRET - outside the jail\n")
+        for outside_dir in (base, sibling_dir):
+            with open(os.path.join(outside_dir, SECRET_NAME), "w") as f:
+                f.write("TOP SECRET - outside the jail\n")
 
         server = subprocess.Popen(
             (str(server_path), "-p", str(port), root_dir),
