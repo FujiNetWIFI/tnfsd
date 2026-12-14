@@ -21,7 +21,9 @@
  *
  * tnfs daemon compile time configuration */
 
-#define TNFSD_PORT	16384	/* UDP port to listen on */
+#include <limits.h>
+
+#define TNFSD_PORT	16384	/* default UDP and TCP port to listen on */
 #define MAXMSGSZ	532	/* maximum size of a TNFS message */
 #define MAX_FD_PER_CONN	16	/* maximum open file descriptors per client */
 #define MAX_DHND_PER_CONN 8	/* max open directories per client */
@@ -30,13 +32,18 @@
                                       MAX_SESSIONS or MOUNT never recycles. */
 #define MAX_TCP_CONN        4096   /* maximum number of TCP connections */
 #define SESSION_TIMEOUT 600 /* Sessions are thrown out after no contact for this many seconds. 0 = no timeout */
-#define CONN_TIMEOUT    600 /* TCP connections are thrown out after no contact for this many seconds. 0 = no timeout */
+#define CONN_TIMEOUT    600 /* TCP connections are thrown out after no contact for this many seconds */
 #define DIR_HANDLE_TIMEOUT 300 /* How long the traversal dir handles are cached. */
 #define TNFS_HEADERSZ	4	/* minimum header size */
-#define TNFS_MAX_PAYLOAD (MAXMSGSZ - TNFS_HEADERSZ - 1) /* Maximum usuable payload in a UDP datagram (-1 for status byte) */
+#define TNFS_MAX_PAYLOAD (MAXMSGSZ - TNFS_HEADERSZ - 1) /* Maximum usable payload in a UDP datagram (-1 for status byte) */
 #define MAX_TNFSPATH	256	/* maximum path length */
 #define MAX_FILEPATH	384	/* Maximum path + filename */
-#define MAX_ROOT	128	/* maximum root dir length */
+#define MAX_ROOT	128	/* maximum root dir length, including the NUL */
+#ifdef WIN32
+#define MAX_REALPATH	1024	/* maximum resolved path length */
+#else
+#define MAX_REALPATH	PATH_MAX	/* realpath() requires this much */
+#endif
 #define PROTOVERSION_LSB 0x03	/* Protocol version, LSB */
 #define PROTOVERSION_MSB 0x01	/* Protocol version, MSB */
 #define TIMEOUT_LSB	0xE8	/* Timeout LSB (1 sec) */

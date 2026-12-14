@@ -173,12 +173,12 @@ void _tnfs_free_dir_handle(dir_handle* dhandle);
 int _tnfs_find_free_dir_handle(Session *s, const char *path, uint8_t diropt, uint8_t sortopt, const char *pattern, bool reuse);
 
 char root[MAX_ROOT]; /* root for all operations */
-char realroot[MAX_ROOT]; /* full path of the tnfs root dir */
+char realroot[MAX_REALPATH]; /* full path of the tnfs root dir */
 char dirbuf[MAX_FILEPATH];
 
 int tnfs_setroot(const char *rootdir)
 {
-	if (strlen(rootdir) > MAX_ROOT)
+	if (strlen(rootdir) >= MAX_ROOT)
 		return -1;
 
 	/* realroot is what validate_path() compares every listing against. If
@@ -186,7 +186,8 @@ int tnfs_setroot(const char *rootdir)
 	 * check runs against garbage, so refuse to start instead. tnfsd.c
 	 * already reports a -1 here as "Invalid root directory". */
 #ifdef WIN32
-	if (GetFullPathNameA(rootdir, MAX_ROOT, realroot, NULL) == 0)
+	DWORD len = GetFullPathNameA(rootdir, sizeof(realroot), realroot, NULL);
+	if (len == 0 || len >= sizeof(realroot))
 		return -1;
 #else
 	if (realpath(rootdir, realroot) == NULL)
@@ -316,11 +317,12 @@ int validate_path(Session *s, const char *path)
 #if defined(UNIX) && !defined(ENABLE_CHROOT)
 	return 1; // Always allow symlinks when we're intentionally avoiding chroot
 #else
-	char valpath[MAX_FILEPATH];
+	char valpath[MAX_REALPATH];
 
 	/* valpath is indeterminate on failure, so never compare it then */
 #ifdef WIN32
-	if (GetFullPathNameA(path, MAX_FILEPATH, valpath, NULL) == 0)
+	DWORD len = GetFullPathNameA(path, sizeof(valpath), valpath, NULL);
+	if (len == 0 || len >= sizeof(valpath))
 		return 0;
 #else
 	char existing[MAX_TNFSPATH];

@@ -52,6 +52,7 @@ INSIDE_NAME = "inside.txt"
 SECRET_NAME = "secret.txt"
 SUBDIR_NAME = "subdir"
 SIBLING_NAME = "root-private"
+MAX_ROOT = 128  # src/config.h; includes the NUL
 
 
 def find_available_port():
@@ -264,12 +265,8 @@ def run_checks(client):
             )
 
 
-def main():
-    default_server = Path(__file__).resolve().parents[1] / "bin" / "tnfsd"
-    server_path = Path(sys.argv[1] if len(sys.argv) > 1 else default_server).resolve()
-    if not server_path.is_file():
-        raise FileNotFoundError(f"tnfsd binary not found: {server_path}")
-
+def check_root(server_path, base, root_arg, cwd=None):
+    """Populate base, serve base/root as root_arg, and run the checks."""
     port = find_available_port()
     address = (HOST, port)
 
@@ -281,32 +278,67 @@ def main():
     #     root/             <- the served TNFS root
     #       inside.txt      <- must be reachable
     #       subdir/
-    with tempfile.TemporaryDirectory(prefix="tnfsd-confinement-") as base:
-        root_dir = os.path.join(base, "root")
-        os.mkdir(root_dir)
-        os.mkdir(os.path.join(root_dir, SUBDIR_NAME))
-        sibling_dir = os.path.join(base, SIBLING_NAME)
-        os.mkdir(sibling_dir)
-        with open(os.path.join(root_dir, INSIDE_NAME), "w") as f:
-            f.write("in the jail\n")
-        for outside_dir in (base, sibling_dir):
-            with open(os.path.join(outside_dir, SECRET_NAME), "w") as f:
-                f.write("TOP SECRET - outside the jail\n")
+    root_dir = os.path.join(base, "root")
+    os.makedirs(os.path.join(root_dir, SUBDIR_NAME))
+    sibling_dir = os.path.join(base, SIBLING_NAME)
+    os.mkdir(sibling_dir)
+    with open(os.path.join(root_dir, INSIDE_NAME), "w") as f:
+        f.write("in the jail\n")
+    for outside_dir in (base, sibling_dir):
+        with open(os.path.join(outside_dir, SECRET_NAME), "w") as f:
+            f.write("TOP SECRET - outside the jail\n")
 
-        server = subprocess.Popen(
-            (str(server_path), "-p", str(port), root_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        client = TnfsClient(address)
-        try:
-            wait_until_ready(server, address)
-            client.mount("/")
-            run_checks(client)
-        finally:
-            client.close()
-            stop_server(server)
+    server = subprocess.Popen(
+        (str(server_path), "-p", str(port), root_arg),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    client = TnfsClient(address)
+    try:
+        wait_until_ready(server, address)
+        client.mount("/")
+        run_checks(client)
+    finally:
+        client.close()
+        stop_server(server)
+
+
+def check_oversized_root(server_path, tmp):
+    """A root one byte too long must be refused, not truncated."""
+    root_dir = os.path.join(tmp, "r" * (MAX_ROOT - len(tmp) - 1))
+    os.mkdir(root_dir)
+    server = subprocess.Popen(
+        (str(server_path), "-p", str(find_available_port()), root_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        server.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"tnfsd started with a {len(root_dir)}-character root")
+    finally:
+        stop_server(server)
+
+
+def main():
+    default_server = Path(__file__).resolve().parents[1] / "bin" / "tnfsd"
+    server_path = Path(sys.argv[1] if len(sys.argv) > 1 else default_server).resolve()
+    if not server_path.is_file():
+        raise FileNotFoundError(f"tnfsd binary not found: {server_path}")
+
+    with tempfile.TemporaryDirectory(prefix="tnfsd-confinement-") as base:
+        check_root(server_path, base, os.path.join(base, "root"))
+
+    # A short relative root can still resolve to a long path.
+    with tempfile.TemporaryDirectory(prefix="tnfsd-confinement-") as tmp:
+        base = os.path.join(tmp, *["d" * 100] * 5)
+        check_root(server_path, base, ".", cwd=os.path.join(base, "root"))
+
+    with tempfile.TemporaryDirectory(prefix="tnfsd-confinement-") as tmp:
+        check_oversized_root(server_path, tmp)
 
     print("PASS: tnfsd confined the client to the served root")
 
