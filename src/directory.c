@@ -20,7 +20,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  *
- * TNFS daemon datagram handler
+ * TNFS daemon directory functions
  *
  * */
 
@@ -133,7 +133,7 @@ static int wildcard( const char *pattern, const char *str ) {
 	if( *pattern=='?' )  return *str && (*str != '.') && wildcard(pattern+1, str+1);
 	return ((*str|32) == (*pattern|32)) && wildcard(pattern+1, str+1);
 }
-static double rng(uint64_t *seed) { // returns [0,1)
+static double rng(uint64_t *seed) { // returns 0 to 2^32
 	uint64_t z = (*seed += UINT64_C(0x9e3779b97f4a7c15));
 	z = (z ^ (z >> 30)) *  UINT64_C(0xbf58476d1ce4e5b9);
 	z = (z ^ (z >> 27)) *  UINT64_C(0x94d049bb133111eb);
@@ -239,7 +239,7 @@ static void _load_ignore_for_opendir_ext(struct tnfs_opendir_ext *handle, const 
 	fclose(f);
 }
 #endif
-/* validates a path points to an actual directory */
+/* validates the session's root is an actual directory; path is unused */
 int validate_dir(Session *s, const char *path)
 {
 	char fullpath[MAX_TNFSPATH];
@@ -267,7 +267,7 @@ int validate_dir(Session *s, const char *path)
 		}
 	}
 
-	/* stat failed */
+	/* stat failed, or not a directory */
 	return -1;
 }
 
@@ -284,9 +284,33 @@ void get_root(Session *s, char *buf, int bufsz)
 	}
 }
 
+#if !defined(UNIX) || defined(ENABLE_CHROOT)
+static bool _is_separator(char c)
+{
+#ifdef WIN32
+	return c == '/' || c == '\\';
+#else
+	return c == '/';
+#endif
+}
+
+static bool _is_in_realroot(const char *resolved)
+{
+	size_t len = strlen(realroot);
+
+	/* realroot can end in a separator: "/", "C:\" */
+	while (len > 0 && _is_separator(realroot[len - 1]))
+		len--;
+
+	return strncmp(resolved, realroot, len) == 0
+		&& (resolved[len] == '\0' || _is_separator(resolved[len]));
+}
+#endif
+
 /* validates the path is inside our root dir
    Returns 1 if path is inside tnfs root
-   Returns 0 if path is outside tnfs root */
+   Returns 0 if path is outside tnfs root
+   A missing path is judged by its nearest existing parent */
 int validate_path(Session *s, const char *path)
 {
 #if defined(UNIX) && !defined(ENABLE_CHROOT)
@@ -294,22 +318,31 @@ int validate_path(Session *s, const char *path)
 #else
 	char valpath[MAX_FILEPATH];
 
-	/* On failure valpath is left indeterminate, so the strstr() below would
-	 * run over uninitialized stack and could match by accident. Treat an
-	 * unresolvable path as outside the root. */
+	/* valpath is indeterminate on failure, so never compare it then */
 #ifdef WIN32
 	if (GetFullPathNameA(path, MAX_FILEPATH, valpath, NULL) == 0)
 		return 0;
 #else
-	if (realpath(path, valpath) == NULL)
-		return 0;
+	char existing[MAX_TNFSPATH];
+	strlcpy(existing, path, sizeof(existing));
+
+	while (realpath(existing, valpath) == NULL)
+	{
+		char *slash = strrchr(existing, '/');
+
+		if ((errno != ENOENT && errno != ENOTDIR) || slash == NULL || strcmp(existing, "/") == 0)
+			return 0;
+
+		/* keep the slash when the parent is "/" */
+		slash[slash == existing ? 1 : 0] = '\0';
+	}
 #endif
 
 #ifdef DEBUG
 	fprintf(stderr, "validate path: %s::%s == ", valpath, realroot);
 #endif
 
-	if (strstr(valpath, realroot) != NULL)
+	if (_is_in_realroot(valpath))
 	{
 #ifdef DEBUG
 	fprintf(stderr, "PASSED\n");
@@ -329,7 +362,7 @@ int validate_path(Session *s, const char *path)
 /* normalize paths, remove multiple delimiters
  * the new path at most will be exactly the same as the old
  * one, and if the path is modified it will be shorter so
- * doing "normalize_path(buf, buf, sizeof(buf)) is fine */
+ * doing "normalize_path(buf, buf, sizeof(buf))" is fine */
 void normalize_path(char *newbuf, char *oldbuf, int bufsz)
 {
 	/* save newbuf; post-processed at end of function (TNFS_DIR_EXT only) */
@@ -345,7 +378,6 @@ void normalize_path(char *newbuf, char *oldbuf, int bufsz)
 
 	while (*oldbuf && count < bufsz - 1)
 	{
-		/* ...convert backslashes, too */
 		if (*oldbuf != '/')
 		{
 			slash = 0;
@@ -375,7 +407,7 @@ void normalize_path(char *newbuf, char *oldbuf, int bufsz)
 #endif
 
 #ifdef TNFS_DIR_EXT
-	/* truncate wildcards and options from result. 'games/B?/snapshot.sna;xsi' => 'games/snapshot.sna' */
+	/* truncate wildcards and options from result. 'games/B?/snapshot.sna;xsi' => '/games/snapshot.sna' */
 	if(strchr(bakbuf,'*') || strchr(bakbuf,'?') || strchr(bakbuf,';'))
 	{
 		char *output = strdup(bakbuf); output[0] = '\0';
@@ -549,7 +581,7 @@ void tnfs_readdir(Header *hdr, Session *s, unsigned char *databuf, int datasz)
 		/* repeat if options and conditions do not match */
 		if(handle->do_exclude_sysnames) if(entry->d_name[0] == '.') goto repeat;
 		if(handle->wildcard) if(!wildcard(handle->wildcard, entry->d_name)) goto repeat;
-		/* stat here for 'd' and 'f' flags. bypass if needed */
+		/* skip directories or files for the 'd' and 'f' flags */
 		if( handle->do_exclude_dirs ) if(entry->d_type == DT_DIR) goto repeat;
 		if( handle->do_exclude_files ) if(entry->d_type != DT_DIR) goto repeat;
 		/* convert to 'l'owercase/'u'ppercase/'c'amelcase here as needed */
@@ -589,8 +621,7 @@ void tnfs_closedir(Header *hdr, Session *s, unsigned char *databuf, int datasz)
 
 	dh->open = false;
 
-	/* Plain OPENDIR caches nothing, so release the fd here; every reclaim path
-	 * keys off 'loaded', which plain OPENDIR never sets. A loaded (OPENDIRX)
+	/* Plain OPENDIR caches nothing, so release the fd here. A loaded (OPENDIRX)
 	 * handle keeps its entry list and is freed by _tnfs_free_dir_handle(). */
 	if (!dh->loaded && dh->handle != NULL)
 	{
@@ -759,7 +790,7 @@ void tnfs_readdirx(Header *hdr, Session *s, unsigned char *databuf, int datasz)
 		return;
 	}
 	// req_count of '0' means "as many as will fit in the reply"
-	// any other value sets a max number of replies to send
+	// any other value sets a max number of entries to send
 	uint8_t req_count = databuf[1];
 
 	dir_handle *dh = &s->dhandles[sid];
@@ -885,7 +916,7 @@ bool _pattern_match(const char *src, const char *pattern)
 	// Lookup table for storing results of subproblems
 	bool lookup[n + 1][m + 1];
 
-	// Initailze lookup table to false
+	// Initialize lookup table to false
 	memset(lookup, false, sizeof(lookup));
 
 	// Empty pattern can match with empty string
@@ -978,9 +1009,8 @@ int _load_directory(dir_handle *dirh, uint8_t diropts, uint8_t sortopts, uint16_
 		// Try to stat the file before we can decide on other things
 		fileinfo_t finf;
 		snprintf(temp_statpath, sizeof(temp_statpath), "%s%c%s", dirh->path, FILEINFO_PATHSEPARATOR, entry->d_name);
-		/* temp_statpath is twice the size of statpath, so a long enough
-		 * dir + entry name leaves strncpy's copy unterminated and the
-		 * stat() below reads off the end of the buffer. */
+		/* temp_statpath can be longer than statpath; strncpy would leave the
+		 * copy unterminated */
 		strlcpy(statpath, temp_statpath, sizeof(statpath));
 		if (get_fileinfo(statpath, &finf) == 0)
 		{
@@ -1003,7 +1033,7 @@ int _load_directory(dir_handle *dirh, uint8_t diropts, uint8_t sortopts, uint16_
 			if ((diropts & TNFS_DIROPT_NO_FOLDERS) && (finf.flags & FILEINFOFLAG_DIRECTORY))
 				continue;
 
-			// Create a new directory_entry_node to add to our list
+			// Create a new directory_entry_list_node to add to our list
 			directory_entry_list_node *node = calloc(1, sizeof(directory_entry_list_node));
 
 			// Copy the name into the node
@@ -1202,7 +1232,7 @@ void dirlist_push(directory_entry_list *dlist, directory_entry_list_node *node)
 	*dlist = node;
 }
 
-/* Returns poitner to node at index given or NULL if no such index */
+/* Returns pointer to node at index given or NULL if no such index */
 directory_entry_list_node *dirlist_get_node_at_index(directory_entry_list dlist, uint32_t index)
 {
 	uint32_t i = 0;
@@ -1212,7 +1242,7 @@ directory_entry_list_node *dirlist_get_node_at_index(directory_entry_list dlist,
 	return dlist;
 }
 
-/* Returns poitner to node at index given or NULL if no such index */
+/* Returns index of node given or the list length if not found */
 uint32_t dirlist_get_index_for_node(directory_entry_list dlist, directory_entry_list_node *node)
 {
 	uint32_t i = 0;
