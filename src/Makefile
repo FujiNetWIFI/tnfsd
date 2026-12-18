@@ -91,4 +91,4 @@ atari.o: atari.c atari.h
 endif
 
 clean:
-	$(RM) -f $(OBJS) atari_bootsector.bin atari_bootsector.h bin/$(EXEC)
+	$(RM) -f $(OBJS) atari_bootsector.bin atari_bootsector.h ../bin/$(EXEC)
