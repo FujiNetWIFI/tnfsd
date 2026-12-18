@@ -900,7 +900,9 @@ void tnfs_close_stale_connections(TcpConnection *tcp_conn_list)
 	{
 		if (tcp_conn->cli_fd != 0)
 		{
-			if ((now - tcp_conn->last_contact) > CONN_TIMEOUT)
+			/* last_contact 0 = marked dead */
+			if (tcp_conn->last_contact == 0 ||
+				(CONN_TIMEOUT > 0 && (now - tcp_conn->last_contact) > CONN_TIMEOUT))
 			{
 				MSGLOG(tcp_conn->cliaddr.sin_addr.s_addr, "Socket is no longer active; disconnecting.");
 				tnfs_close_tcp(tcp_conn);
