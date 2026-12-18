@@ -106,8 +106,6 @@ static void _load_ignore_for_dhandle(dir_handle *dirh)
 #ifdef TNFS_DIR_EXT
 #include <stdint.h>
 #include <string.h>
-/* forward prototype for opendir_ext loader (struct defined below) */
-static void _load_ignore_for_opendir_ext(struct tnfs_opendir_ext *handle, const char *dirpath);
 struct tnfs_opendir_ext {
 	struct dirent **namelist;
 	int at, start, inc, total, visited;
@@ -124,6 +122,19 @@ struct tnfs_opendir_ext {
 	char **ignore_patterns;
 	int ignore_count;
 };
+static void _free_opendir_ext(void *p)
+{
+	struct tnfs_opendir_ext *handle = p;
+
+	for (int i = 0; i < handle->total; ++i)
+		free(handle->namelist[i]);
+	free(handle->namelist);
+	free(handle->wildcard);
+	for (int i = 0; i < handle->ignore_count; ++i)
+		free(handle->ignore_patterns[i]);
+	free(handle->ignore_patterns);
+	free(handle);
+}
 static int alphacase_sort(const struct dirent **a, const struct dirent **b) {
 	return strcasecmp((*a)->d_name, (*b)->d_name);
 }
@@ -198,7 +209,6 @@ int tnfs_setroot(const char *rootdir)
 	return 0;
 }
 #if defined(TNFS_DIR_EXT)
-/* implement loader for opendir_ext now that struct is defined */
 static void _load_ignore_for_opendir_ext(struct tnfs_opendir_ext *handle, const char *dirpath)
 {
 	char ignorepath[MAX_TNFSPATH + 16];
@@ -521,6 +531,7 @@ void tnfs_opendir(Header *hdr, Session *s, unsigned char *databuf, int datasz)
 			handle->ignore_count = 0;
 
 			s->dhandles[i].handle = (void*)handle;
+			s->dhandles[i].open = true;
 #else
 		if ((dptr = opendir(s->dhandles[i].path)) != NULL)
 		{
@@ -623,11 +634,15 @@ void tnfs_closedir(Header *hdr, Session *s, unsigned char *databuf, int datasz)
 
 	dh->open = false;
 
-	/* Plain OPENDIR caches nothing, so release the fd here. A loaded (OPENDIRX)
+	/* A plain OPENDIR handle is never reused, so release it here. A loaded (OPENDIRX)
 	 * handle keeps its entry list and is freed by _tnfs_free_dir_handle(). */
 	if (!dh->loaded && dh->handle != NULL)
 	{
+#ifdef TNFS_DIR_EXT
+		_free_opendir_ext(dh->handle);
+#else
 		closedir((DIR *)dh->handle);
+#endif
 		dh->handle = NULL;
 	}
 
@@ -1365,32 +1380,16 @@ void dirlist_sort(directory_entry_list *dlist, uint8_t sortopts)
 
 void _tnfs_free_dir_handle(dir_handle* dhandle)
 {
-	#ifdef TNFS_DIR_EXT
-	/* deallocate ext iterator */
-	struct tnfs_opendir_ext *handle = (struct tnfs_opendir_ext*) dhandle->handle;
-	/* A slot can be reclaimed before opendir succeeded, leaving no iterator. */
-	if (handle != NULL)
-	{
-		for(int i = 0; i < handle->total; ++i)
-		{
-			free(handle->namelist[i]);
-		}
-		if(handle->namelist) free(handle->namelist);
-		if(handle->wildcard) free(handle->wildcard);
-		if(handle->ignore_patterns)
-		{
-			for (int i = 0; i < handle->ignore_count; ++i)
-				free(handle->ignore_patterns[i]);
-			free(handle->ignore_patterns);
-		}
-		free(handle);
-	}
-#else
+#ifdef TNFS_DIR_EXT
+	/* OPENDIRX leaves a DIR here; plain OPENDIR an ext iterator */
+	if (dhandle->handle != NULL && !dhandle->loaded)
+		_free_opendir_ext(dhandle->handle);
+	else
+#endif
 	if (dhandle->handle != NULL)
 	{
 		closedir(dhandle->handle);
 	}
-#endif
 
     /* free any loaded ignore patterns */
     _free_ignore_patterns(dhandle);
